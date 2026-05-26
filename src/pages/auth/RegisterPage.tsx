@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import type { Resolver } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -8,7 +7,6 @@ import { z } from 'zod';
 import { Building2, Eye, EyeOff, GraduationCap, Loader2, Users, UserCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { authApi } from '../../api/auth.api';
-import { companyApi } from '../../api';
 import { useAuthStore } from '../../stores/auth.store';
 import { clsx } from 'clsx';
 import { getErrorMessage } from '../../lib/errors';
@@ -60,10 +58,7 @@ const supervisorSchema = z.object({
     .regex(/\d/, 'Password needs 1 number'),
   confirmPassword: z.string(),
   phone: phoneSchema,
-  companyId: z.string().optional(),
-  companyName: z.string().optional(),
-}).refine(d => Boolean(d.companyId || d.companyName?.trim()), {
-  message: 'Select or enter the company this supervisor belongs to', path: ['companyName'],
+  companyName: z.string().trim().min(2, 'Company name is required'),
 }).refine(d => d.password === d.confirmPassword, {
   message: "Passwords don't match", path: ['confirmPassword'],
 });
@@ -77,7 +72,6 @@ type RegisterForm = {
   course?: string;
   yearOfStudy?: number;
   phone?: string;
-  companyId?: string;
   companyName?: string;
 };
 
@@ -86,18 +80,11 @@ export default function RegisterPage() {
   const [showPwd, setShowPwd] = useState(false);
   const { setAuth } = useAuthStore();
   const navigate = useNavigate();
-  const { data: companies = [] } = useQuery({
-    queryKey: ['registrationCompanies'],
-    queryFn: () => companyApi.getAll().then(r => r.data.data ?? []),
-    retry: false,
-  });
 
   const schema = role === 'student' ? studentSchema : supervisorSchema;
-  const { register, handleSubmit, formState: { errors, isSubmitting }, reset, watch } = useForm<RegisterForm>({
+  const { register, handleSubmit, formState: { errors, isSubmitting }, reset } = useForm<RegisterForm>({
     resolver: zodResolver(schema) as Resolver<RegisterForm>,
   });
-  const selectedCompanyId = watch('companyId');
-  const selectedCompany = companies.find(company => String(company.id) === selectedCompanyId);
 
   const onRoleChange = (r: Role) => { setRole(r); reset(); };
 
@@ -106,7 +93,7 @@ export default function RegisterPage() {
       const [firstName, ...restName] = data.name.trim().split(/\s+/);
       const lastName = restName.join(' ');
       const phoneNumber = normalizePhone(data.phone);
-      const companyName = selectedCompany?.companyName ?? data.companyName?.trim();
+      const companyName = data.companyName?.trim();
       const res = role === 'student'
         ? await authApi.registerStudent({
             firstName,
@@ -128,7 +115,6 @@ export default function RegisterPage() {
             password: data.password,
             role: 'supervisor',
             phoneNumber,
-            companyId: data.companyId || undefined,
             companyName,
             supervisorType: 'company',
           });
@@ -236,25 +222,14 @@ export default function RegisterPage() {
                     <Building2 size={16} />
                     Company reference
                   </div>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <label className="label">Registered company</label>
-                      <select {...register('companyId')} className="input">
-                        <option value="">Select company</option>
-                        {companies.map(company => (
-                          <option key={company.id} value={company.id}>{company.companyName}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="label">{selectedCompany ? 'Company name' : 'Company name'} <span className="text-red-400">*</span></label>
-                      <input
-                        {...register('companyName')}
-                        placeholder={selectedCompany?.companyName ?? 'Company name'}
-                        className="input"
-                      />
-                      {errors.companyName && <p className="form-error">⚠ {errors.companyName.message}</p>}
-                    </div>
+                  <div>
+                    <label className="label">Company name <span className="text-red-400">*</span></label>
+                    <input
+                      {...register('companyName')}
+                      placeholder="Company name"
+                      className="input"
+                    />
+                    {errors.companyName && <p className="form-error">⚠ {errors.companyName.message}</p>}
                   </div>
                 </div>
                 <div>
