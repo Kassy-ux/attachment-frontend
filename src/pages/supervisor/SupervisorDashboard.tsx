@@ -1,0 +1,567 @@
+import { useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { format } from 'date-fns';
+import {
+  AlertCircle, BookOpen, Building2, CheckCircle2, FileText, Loader2,
+  Star, Users, XCircle,
+} from 'lucide-react';
+import toast from 'react-hot-toast';
+import { dailyLogApi, evaluationApi, studentApi, weeklyReportApi } from '../../api';
+import { EmptyState, FormField, Modal, PageHeader, PageLoader, StatCard, StatusBadge } from '../../components/ui';
+import { resolveBackendUrl } from '../../lib/axios';
+import { getErrorMessage } from '../../lib/errors';
+import { useAuthStore } from '../../stores/auth.store';
+import type { AuthUser, DailyLog, Evaluation, Student, WeeklyReport } from '../../types';
+
+type Tab = 'logs' | 'reports' | 'evaluation';
+type SupervisorDashboardProps = {
+  readOnly?: boolean;
+};
+
+type EvaluationForm = {
+  performanceScore: number;
+  communicationScore: number;
+  technicalSkillScore: number;
+  punctualityScore: number;
+  comments: string;
+  recommendation: string;
+};
+
+const studentIdOf = (student: Student) => student.studentId ?? student.id;
+const studentNameOf = (student?: Student | null) => student?.user?.name ?? student?.fullName ?? 'Student';
+const studentRegOf = (student?: Student | null) => student?.regNumber ?? student?.registrationNumber ?? '';
+const studentCompanyNameOf = (student?: Student | null) => student?.company?.companyName ?? student?.companyName ?? '';
+const logDateOf = (log: DailyLog) => log.date ?? log.logDate ?? log.createdAt;
+const logStatusOf = (log: DailyLog) => log.isApproved ? 'approved' : 'pending';
+const reportBodyOf = (report: WeeklyReport) => report.description ?? report.summary ?? report.content ?? '';
+const evaluationIdOf = (evaluation?: Evaluation) => evaluation?.evaluationId ?? evaluation?.id;
+const normalizeKey = (value?: string | null) => value?.trim().toLowerCase() ?? '';
+const studentMatchesSupervisor = (student: Student, user?: AuthUser | null) => {
+  if (!user) return false;
+
+  const userId = String(user.id);
+  const userEmail = normalizeKey(user.email);
+  const userCompany = normalizeKey(user.companyName ?? user.company?.companyName);
+
+  return String(student.supervisorId ?? '') === userId ||
+    String(student.supervisor?.id ?? '') === userId ||
+    normalizeKey(student.supervisorEmail ?? student.supervisor?.email) === userEmail ||
+    (user.companyId ? String(student.companyId ?? student.company?.id ?? '') === String(user.companyId) : false) ||
+    Boolean(userCompany && normalizeKey(studentCompanyNameOf(student)) === userCompany);
+};
+
+function EvaluationCard({
+  evaluation,
+  isPending,
+  onSave,
+}: {
+  evaluation?: Evaluation;
+  isPending: boolean;
+  onSave: (data: EvaluationForm) => void;
+}) {
+  const [form, setForm] = useState<EvaluationForm>({
+    performanceScore: evaluation?.performanceScore ?? 8,
+    communicationScore: evaluation?.communicationScore ?? 8,
+    technicalSkillScore: evaluation?.technicalSkillScore ?? 8,
+    punctualityScore: evaluation?.punctualityScore ?? 8,
+    comments: evaluation?.comments ?? '',
+    recommendation: evaluation?.recommendation ?? '',
+  });
+
+  return (
+    <form
+      onSubmit={e => { e.preventDefault(); onSave(form); }}
+      className="card p-5"
+    >
+      <div className="mb-4 flex items-center justify-between">
+        <h3 className="font-bold text-slate-800">{evaluation ? 'Update Evaluation' : 'Send Evaluation'}</h3>
+        {evaluation && <StatusBadge status="reviewed" />}
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {([
+          ['performanceScore', 'Performance'],
+          ['communicationScore', 'Communication'],
+          ['technicalSkillScore', 'Technical skill'],
+          ['punctualityScore', 'Punctuality'],
+        ] as const).map(([key, label]) => (
+          <FormField key={key} label={`${label} (1-10)`}>
+            <input
+              type="number"
+              min={1}
+              max={10}
+              value={form[key]}
+              onChange={e => setForm(current => ({ ...current, [key]: Number(e.target.value) }))}
+              className="input"
+            />
+          </FormField>
+        ))}
+      </div>
+      <div className="mt-4 space-y-4">
+        <FormField label="Comments">
+          <textarea
+            value={form.comments}
+            onChange={e => setForm(current => ({ ...current, comments: e.target.value }))}
+            rows={4}
+            className="input resize-none"
+          />
+        </FormField>
+        <FormField label="Recommendation">
+          <textarea
+            value={form.recommendation}
+            onChange={e => setForm(current => ({ ...current, recommendation: e.target.value }))}
+            rows={3}
+            className="input resize-none"
+          />
+        </FormField>
+      </div>
+      <div className="mt-5 flex justify-end">
+        <button type="submit" disabled={isPending} className="btn-primary">
+          {isPending ? <Loader2 size={15} className="animate-spin" /> : <Star size={15} />}
+          Save Evaluation
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function EvaluationSummary({ evaluation }: { evaluation?: Evaluation }) {
+  if (!evaluation) {
+    return (
+      <div className="card">
+        <EmptyState icon={<Star size={32} />} title="No evaluation yet" description="The company supervisor has not submitted an evaluation for this student." />
+      </div>
+    );
+  }
+
+  const scores = [
+    ['Performance', evaluation.performanceScore],
+    ['Communication', evaluation.communicationScore],
+    ['Technical skill', evaluation.technicalSkillScore],
+    ['Punctuality', evaluation.punctualityScore],
+  ];
+
+  return (
+    <div className="card p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <h3 className="font-bold text-slate-800">Evaluation Summary</h3>
+        <StatusBadge status={evaluation.isFinalized ? 'approved' : 'reviewed'} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {scores.map(([label, value]) => (
+          <div key={label} className="rounded-lg border border-slate-100 px-4 py-3">
+            <p className="text-xs text-slate-500">{label}</p>
+            <p className="mt-1 text-lg font-bold text-slate-900">{value ?? '-'}</p>
+          </div>
+        ))}
+      </div>
+      {(evaluation.comments || evaluation.recommendation || evaluation.supervisorComments) && (
+        <div className="mt-4 space-y-3 text-sm text-slate-700">
+          {evaluation.comments && <p className="rounded-lg bg-slate-50 p-3">{evaluation.comments}</p>}
+          {evaluation.recommendation && <p className="rounded-lg bg-slate-50 p-3">{evaluation.recommendation}</p>}
+          {evaluation.supervisorComments && <p className="rounded-lg bg-slate-50 p-3">{evaluation.supervisorComments}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function SupervisorDashboard({ readOnly = false }: SupervisorDashboardProps) {
+  const { user } = useAuthStore();
+  const isReadOnly = readOnly || user?.role === 'academic_supervisor';
+  const [selectedStudentId, setSelectedStudentId] = useState<string | number | null>(null);
+  const [tab, setTab] = useState<Tab>('logs');
+  const [selectedLog, setSelectedLog] = useState<DailyLog | null>(null);
+  const [selectedReport, setSelectedReport] = useState<WeeklyReport | null>(null);
+  const [reviewComment, setReviewComment] = useState('');
+  const qc = useQueryClient();
+
+  const { data: rawStudents = [], isLoading: studentsLoading } = useQuery({
+    queryKey: ['supervisorStudents'],
+    queryFn: () => studentApi.getAll().then(r => r.data.data ?? []),
+  });
+  const students = useMemo(() => {
+    if (isReadOnly) return rawStudents;
+
+    const matched = rawStudents.filter(student => studentMatchesSupervisor(student, user));
+    return matched.length > 0 ? matched : rawStudents;
+  }, [isReadOnly, rawStudents, user]);
+
+  const effectiveSelectedStudentId = selectedStudentId ?? (students[0] ? studentIdOf(students[0]) : null);
+  const selectedStudent = useMemo(
+    () => students.find(student => String(studentIdOf(student)) === String(effectiveSelectedStudentId)) ?? null,
+    [effectiveSelectedStudentId, students]
+  );
+
+  const studentId = selectedStudent ? studentIdOf(selectedStudent) : null;
+
+  const { data: logs = [], isLoading: logsLoading } = useQuery({
+    queryKey: ['supervisorStudentLogs', studentId],
+    enabled: !!studentId,
+    queryFn: () => dailyLogApi.getStudentLogs(studentId!).then(r => r.data.data ?? []),
+  });
+
+  const { data: reports = [], isLoading: reportsLoading } = useQuery({
+    queryKey: ['supervisorStudentReports', studentId],
+    enabled: !!studentId,
+    queryFn: () => weeklyReportApi.getStudentReports(studentId!).then(r => r.data.data ?? []),
+  });
+
+  const { data: evaluations = [], isLoading: evaluationsLoading } = useQuery({
+    queryKey: ['supervisorStudentEvaluations', studentId],
+    enabled: !!studentId,
+    queryFn: () => evaluationApi.getStudentEvaluations(studentId!).then(r => r.data.data ?? []),
+  });
+
+  const ownEvaluation = evaluations.find(evaluation => String(evaluation.supervisorId) === String(user?.id)) ?? evaluations[0];
+
+  const reviewLogMutation = useMutation({
+    mutationFn: (data: { id: string | number; isApproved: boolean; supervisorComment?: string }) =>
+      dailyLogApi.reviewApproval(data.id, {
+        isApproved: data.isApproved,
+        supervisorComment: data.supervisorComment,
+      }),
+    onSuccess: (_response, data) => {
+      toast.success(`Daily log ${data.isApproved ? 'approved' : 'rejected'}`);
+      qc.invalidateQueries({ queryKey: ['supervisorStudentLogs', studentId] });
+      setSelectedLog(null);
+      setReviewComment('');
+    },
+    onError: (e) => toast.error(getErrorMessage(e, 'Could not review daily log')),
+  });
+
+  const reviewReportMutation = useMutation({
+    mutationFn: (data: { id: string | number; status: 'approved' | 'rejected'; supervisorComment?: string }) =>
+      weeklyReportApi.review(data.id, {
+        status: data.status,
+        supervisorComment: data.supervisorComment,
+      }),
+    onSuccess: (_response, data) => {
+      toast.success(`Report ${data.status}`);
+      qc.invalidateQueries({ queryKey: ['supervisorStudentReports', studentId] });
+      setSelectedReport(null);
+      setReviewComment('');
+    },
+    onError: (e) => toast.error(getErrorMessage(e, 'Could not review report')),
+  });
+
+  const saveEvaluationMutation = useMutation({
+    mutationFn: (data: EvaluationForm) => {
+      if (!studentId) throw new Error('Select a student first.');
+      const payload = {
+        studentId,
+        performanceScore: Number(data.performanceScore),
+        communicationScore: Number(data.communicationScore),
+        technicalSkillScore: Number(data.technicalSkillScore),
+        punctualityScore: Number(data.punctualityScore),
+        comments: data.comments.trim() || undefined,
+        recommendation: data.recommendation.trim() || undefined,
+      };
+      const existingId = evaluationIdOf(ownEvaluation);
+      return existingId ? evaluationApi.update(existingId, payload) : evaluationApi.create(payload);
+    },
+    onSuccess: () => {
+      toast.success('Evaluation saved');
+      qc.invalidateQueries({ queryKey: ['supervisorStudentEvaluations', studentId] });
+    },
+    onError: (e) => toast.error(getErrorMessage(e, 'Could not save evaluation')),
+  });
+
+  if (studentsLoading) return <PageLoader />;
+
+  const pendingLogs = logs.filter(log => !log.isApproved).length;
+  const pendingReports = reports.filter(report => report.status === 'pending' || report.status === 'submitted').length;
+  const companyNames = [...new Set(students.map(studentCompanyNameOf).filter(Boolean))];
+  const companyReference = user?.companyName ?? user?.company?.companyName ?? (companyNames.length === 1 ? companyNames[0] : studentCompanyNameOf(selectedStudent)) ?? '';
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title={isReadOnly ? 'Academic Supervisor Progress' : 'Company Supervisor Workspace'}
+        subtitle={isReadOnly ? 'View assigned student progress without changing submissions' : 'Review assigned students, reports, logs, and evaluations'}
+      />
+
+      {!isReadOnly && (
+        <div className="card p-5">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3">
+              <div className="rounded-lg bg-primary-50 p-3 text-primary-700">
+                <Building2 size={20} />
+              </div>
+              <div>
+                <p className="text-xs font-semibold uppercase text-slate-400">Company Reference</p>
+                <h2 className="text-base font-bold text-slate-900">{companyReference || 'Company not linked'}</h2>
+              </div>
+            </div>
+            <div className="text-sm text-slate-500 sm:text-right">
+              <p className="font-semibold text-slate-800">{user?.name}</p>
+              <p>{user?.email}</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <StatCard title={isReadOnly ? 'Observed Students' : 'Assigned Students'} value={students.length} icon={<Users size={20} className="text-blue-600" />} iconBg="bg-blue-50" />
+        <StatCard title="Pending Logs" value={pendingLogs} icon={<AlertCircle size={20} className="text-yellow-600" />} iconBg="bg-yellow-50" />
+        <StatCard title="Pending Reports" value={pendingReports} icon={<FileText size={20} className="text-purple-600" />} iconBg="bg-purple-50" />
+        <StatCard title="Evaluations" value={evaluations.length} icon={<Star size={20} className="text-green-600" />} iconBg="bg-green-50" />
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
+        <div className="card overflow-hidden">
+          <div className="border-b border-slate-100 px-5 py-4">
+            <h2 className="flex items-center gap-2 font-bold text-slate-800">
+              <Users size={18} /> My Students
+            </h2>
+          </div>
+          {students.length === 0 ? (
+            <EmptyState icon={<Users size={28} />} title="No assigned students" description={isReadOnly ? 'Students available for academic progress review will appear here.' : 'Only students assigned to you will appear here.'} />
+          ) : (
+            <div className="divide-y divide-slate-50">
+              {students.map(student => {
+                const id = studentIdOf(student);
+                const selected = String(id) === String(effectiveSelectedStudentId);
+                return (
+                  <button
+                    key={id}
+                    onClick={() => { setSelectedStudentId(id); setTab('logs'); }}
+                    className={`w-full px-5 py-4 text-left transition-colors hover:bg-slate-50 ${selected ? 'bg-primary-50' : ''}`}
+                  >
+                    <p className="truncate text-sm font-bold text-slate-800">{studentNameOf(student)}</p>
+                    <p className="mt-0.5 truncate text-xs text-slate-500">{studentRegOf(student) || student.course}</p>
+                    <p className="mt-1 truncate text-xs text-slate-400">{studentCompanyNameOf(student) || 'No company assigned'}</p>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-4">
+          {!selectedStudent ? (
+            <div className="card">
+              <EmptyState icon={<BookOpen size={32} />} title="Select a student" description="Choose an assigned student to begin reviewing." />
+            </div>
+          ) : (
+            <>
+              <div className="card p-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">{studentNameOf(selectedStudent)}</h2>
+                    <p className="text-sm text-slate-500">{studentRegOf(selectedStudent)} · {selectedStudent.course}</p>
+                  </div>
+                  <div className="flex rounded-xl bg-slate-100 p-1">
+                    {([
+                      ['logs', 'Logs'],
+                      ['reports', 'Reports'],
+                      ['evaluation', 'Evaluation'],
+                    ] as const).map(([key, label]) => (
+                      <button
+                        key={key}
+                        onClick={() => setTab(key)}
+                        className={`rounded-lg px-3 py-2 text-sm font-semibold ${tab === key ? 'bg-white text-primary-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {tab === 'logs' && (
+                logsLoading ? <PageLoader /> : logs.length === 0 ? (
+                  <div className="card">
+                    <EmptyState icon={<BookOpen size={32} />} title="No daily logs" description="This student has not submitted daily logs yet." />
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {logs.map(log => (
+                      <button key={log.id} onClick={() => setSelectedLog(log)} className="card w-full p-5 text-left transition-shadow hover:shadow-md">
+                        <div className="mb-2 flex items-start justify-between gap-3">
+                          <div>
+                            <p className="font-bold text-slate-800">{format(new Date(logDateOf(log)), 'dd MMM yyyy')}</p>
+                            <p className="text-xs text-slate-400">{log.hoursWorked}h worked</p>
+                          </div>
+                          <StatusBadge status={logStatusOf(log)} />
+                        </div>
+                        <p className="line-clamp-2 text-sm leading-relaxed text-slate-600">{log.taskDone}</p>
+                      </button>
+                    ))}
+                  </div>
+                )
+              )}
+
+              {tab === 'reports' && (
+                reportsLoading ? <PageLoader /> : reports.length === 0 ? (
+                  <div className="card">
+                    <EmptyState icon={<FileText size={32} />} title="No weekly reports" description="This student has not submitted reports yet." />
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {reports.map(report => (
+                      <button key={report.id} onClick={() => setSelectedReport(report)} className="card w-full p-5 text-left transition-shadow hover:shadow-md">
+                        <div className="mb-2 flex items-start justify-between gap-3">
+                          <div>
+                            <p className="font-bold text-slate-800">{report.title ?? `Week ${report.weekNumber} Report`}</p>
+                            <p className="text-xs text-slate-400">Week {report.weekNumber}</p>
+                          </div>
+                          <StatusBadge status={report.status} />
+                        </div>
+                        <p className="line-clamp-2 text-sm leading-relaxed text-slate-600">{reportBodyOf(report)}</p>
+                      </button>
+                    ))}
+                  </div>
+                )
+              )}
+
+              {tab === 'evaluation' && (
+                evaluationsLoading ? <PageLoader /> : (
+                  isReadOnly ? (
+                    <EvaluationSummary evaluation={ownEvaluation} />
+                  ) : (
+                    <EvaluationCard
+                      key={`${studentId}-${evaluationIdOf(ownEvaluation) ?? 'new'}`}
+                      evaluation={ownEvaluation}
+                      isPending={saveEvaluationMutation.isPending}
+                      onSave={(data) => saveEvaluationMutation.mutate(data)}
+                    />
+                  )
+                )
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <Modal
+        open={!!selectedLog}
+        onClose={() => { setSelectedLog(null); setReviewComment(''); }}
+        title="Review Daily Log"
+        size="lg"
+        footer={
+          isReadOnly ? (
+            <button onClick={() => setSelectedLog(null)} className="btn-secondary">Close</button>
+          ) : (
+            <>
+              <button
+                onClick={() => selectedLog && reviewLogMutation.mutate({ id: selectedLog.id, isApproved: false, supervisorComment: reviewComment })}
+                disabled={reviewLogMutation.isPending}
+                className="btn-secondary text-red-600"
+              >
+                <XCircle size={15} /> Reject
+              </button>
+              <button
+                onClick={() => selectedLog && reviewLogMutation.mutate({ id: selectedLog.id, isApproved: true, supervisorComment: reviewComment })}
+                disabled={reviewLogMutation.isPending}
+                className="btn-primary"
+              >
+                {reviewLogMutation.isPending ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
+                Approve
+              </button>
+            </>
+          )
+        }
+      >
+        {selectedLog && (
+          <div className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <p className="label">Date</p>
+                <p className="text-sm font-semibold text-slate-800">{format(new Date(logDateOf(selectedLog)), 'EEEE, dd MMM yyyy')}</p>
+              </div>
+              <div>
+                <p className="label">Hours worked</p>
+                <p className="text-sm font-semibold text-slate-800">{selectedLog.hoursWorked}h</p>
+              </div>
+            </div>
+            <div>
+              <p className="label">Task completed</p>
+              <p className="rounded-xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">{selectedLog.taskDone}</p>
+            </div>
+            <div>
+              <p className="label">Skills learned</p>
+              <p className="rounded-xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">{selectedLog.skillsLearned}</p>
+            </div>
+            {isReadOnly ? (
+              selectedLog.supervisorComment && (
+                <div>
+                  <p className="label">Company supervisor comment</p>
+                  <p className="rounded-xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">{selectedLog.supervisorComment}</p>
+                </div>
+              )
+            ) : (
+              <FormField label="Company supervisor comment">
+                <textarea value={reviewComment} onChange={e => setReviewComment(e.target.value)} rows={4} className="input resize-none" />
+              </FormField>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={!!selectedReport}
+        onClose={() => { setSelectedReport(null); setReviewComment(''); }}
+        title="Review Weekly Report"
+        size="lg"
+        footer={
+          isReadOnly ? (
+            <button onClick={() => setSelectedReport(null)} className="btn-secondary">Close</button>
+          ) : (
+            <>
+              <button
+                onClick={() => selectedReport && reviewReportMutation.mutate({ id: selectedReport.id, status: 'rejected', supervisorComment: reviewComment })}
+                disabled={reviewReportMutation.isPending}
+                className="btn-secondary text-red-600"
+              >
+                <XCircle size={15} /> Reject
+              </button>
+              <button
+                onClick={() => selectedReport && reviewReportMutation.mutate({ id: selectedReport.id, status: 'approved', supervisorComment: reviewComment })}
+                disabled={reviewReportMutation.isPending}
+                className="btn-primary"
+              >
+                {reviewReportMutation.isPending ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
+                Approve
+              </button>
+            </>
+          )
+        }
+      >
+        {selectedReport && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-bold text-slate-800">{selectedReport.title ?? `Week ${selectedReport.weekNumber} Report`}</p>
+                <p className="text-xs text-slate-400">Week {selectedReport.weekNumber}</p>
+              </div>
+              <StatusBadge status={selectedReport.status} />
+            </div>
+            <div>
+              <p className="label">Report details</p>
+              <p className="whitespace-pre-wrap rounded-xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">{reportBodyOf(selectedReport)}</p>
+            </div>
+            {selectedReport.fileUrl && (
+              <a href={resolveBackendUrl(selectedReport.fileUrl)} target="_blank" rel="noopener noreferrer" className="btn-secondary text-sm">
+                <FileText size={15} /> Open report file
+              </a>
+            )}
+            {isReadOnly ? (
+              (selectedReport.supervisorComment || selectedReport.supervisorComments) && (
+                <div>
+                  <p className="label">Company supervisor comment</p>
+                  <p className="whitespace-pre-wrap rounded-xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">
+                    {selectedReport.supervisorComment ?? selectedReport.supervisorComments}
+                  </p>
+                </div>
+              )
+            ) : (
+              <FormField label="Company supervisor comment">
+                <textarea value={reviewComment} onChange={e => setReviewComment(e.target.value)} rows={4} className="input resize-none" />
+              </FormField>
+            )}
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
