@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { addMonths, format } from 'date-fns';
@@ -36,11 +36,17 @@ type CompanyForm = {
   email: string;
   phoneNumber: string;
   address: string;
-  supervisorId: string;
-  supervisorName: string;
-  supervisorEmail: string;
+  supervisorIds: string[];
 };
 
+type CompanySupervisorLink = {
+  id: string;
+  name: string;
+  email: string;
+};
+type CompanySupervisorLinks = Record<string, CompanySupervisorLink[]>;
+
+const supervisorLinksStorageKey = 'attachtrack-company-supervisor-links';
 const today = format(new Date(), 'yyyy-MM-dd');
 const defaultEnd = format(addMonths(new Date(), 3), 'yyyy-MM-dd');
 const emptyCompanyForm: CompanyForm = {
@@ -51,9 +57,7 @@ const emptyCompanyForm: CompanyForm = {
   email: '',
   phoneNumber: '',
   address: '',
-  supervisorId: '',
-  supervisorName: '',
-  supervisorEmail: '',
+  supervisorIds: [],
 };
 
 const studentIdOf = (student: Student) => String(student.studentId ?? student.id);
@@ -61,27 +65,106 @@ const studentNameOf = (student: Student) => student.user?.name ?? student.fullNa
 const studentRegOf = (student: Student) => student.regNumber ?? student.registrationNumber ?? '';
 const supervisorIdOf = (supervisor: Supervisor) => String(supervisor.id ?? supervisor._id);
 const supervisorNameOf = (supervisor: Supervisor) => supervisor.fullName;
+const normalizeKey = (value?: string | null) => value?.trim().toLowerCase() ?? '';
 const companyPlaceOf = (company: Company) => [company.city, company.country].filter(Boolean).join(', ') || company.location || 'Location not set';
 const attachmentFor = (attachments: Attachment[], student: Student) =>
   attachments.find(item => String(item.studentId) === studentIdOf(student) && item.status === 'ongoing');
-const supervisorForCompany = (company: Company, supervisors: Supervisor[]) => {
+const readCompanySupervisorLinks = (): CompanySupervisorLinks => {
+  try {
+    const raw = localStorage.getItem(supervisorLinksStorageKey);
+    const parsed = raw ? JSON.parse(raw) as Record<string, Array<string | CompanySupervisorLink>> : {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).map(([companyId, links]) => [
+        companyId,
+        links.map(link => typeof link === 'string' ? { id: link, name: '', email: '' } : link),
+      ])
+    );
+  } catch {
+    return {};
+  }
+};
+const writeCompanySupervisorLinks = (links: CompanySupervisorLinks) => {
+  localStorage.setItem(supervisorLinksStorageKey, JSON.stringify(links));
+};
+const supervisorLinkFor = (supervisor: Supervisor): CompanySupervisorLink => ({
+  id: supervisorIdOf(supervisor),
+  name: supervisorNameOf(supervisor),
+  email: supervisor.email,
+});
+const companySupervisorIds = (company: Company, links: CompanySupervisorLinks = {}) => {
+  const ids = [
+    ...(links[String(company.id)]?.map(link => link.id) ?? []),
+    ...(company.supervisorIds ?? []),
+    ...(company.supervisors?.map(supervisor => supervisor.id) ?? []),
+    company.supervisorId,
+  ].filter((id): id is string | number => id !== undefined && id !== null);
+
+  return [...new Set(ids.map(String))];
+};
+const companySupervisorNames = (company: Company) => [
+  ...(company.supervisorNames ?? []),
+  ...(company.supervisors?.map(supervisor => supervisor.fullName ?? supervisor.name).filter(Boolean) ?? []),
+  company.supervisorName,
+].filter((name): name is string => Boolean(name));
+const linkedCompanySupervisorNames = (company: Company, links: CompanySupervisorLinks = {}) => [
+  ...(links[String(company.id)]?.map(link => link.name).filter(Boolean) ?? []),
+  ...companySupervisorNames(company),
+];
+const companySupervisorEmails = (company: Company) => [
+  ...(company.supervisorEmails ?? []),
+  ...(company.supervisors?.map(supervisor => supervisor.email).filter(Boolean) ?? []),
+  company.supervisorEmail,
+].filter((email): email is string => Boolean(email));
+const linkedCompanySupervisorEmails = (company: Company, links: CompanySupervisorLinks = {}) => [
+  ...(links[String(company.id)]?.map(link => link.email).filter(Boolean) ?? []),
+  ...companySupervisorEmails(company),
+];
+const supervisorMatchesCompany = (supervisor: Supervisor, company: Company, links: CompanySupervisorLinks = {}) => {
+  const companyId = String(company.id);
+  const companyName = normalizeKey(company.companyName);
+  const supervisorCompanyName = normalizeKey(supervisor.companyName ?? supervisor.company?.companyName);
+  const supervisorId = supervisorIdOf(supervisor);
+  const supervisorEmail = normalizeKey(supervisor.email);
+  const supervisorName = normalizeKey(supervisorNameOf(supervisor));
+
+  return companySupervisorIds(company, links).includes(supervisorId) ||
+    linkedCompanySupervisorEmails(company, links).some(email => normalizeKey(email) === supervisorEmail) ||
+    linkedCompanySupervisorNames(company, links).some(name => normalizeKey(name) === supervisorName) ||
+    String(supervisor.companyId ?? supervisor.company?.id ?? '') === companyId ||
+    Boolean(companyName && supervisorCompanyName === companyName);
+};
+const supervisorsForCompany = (company: Company, supervisors: Supervisor[], links: CompanySupervisorLinks = {}) =>
+  supervisors.filter(supervisor => supervisorMatchesCompany(supervisor, company, links));
+const supervisorForCompany = (company: Company, supervisors: Supervisor[], links: CompanySupervisorLinks = {}) => {
   if (company.supervisorId) {
     const byId = supervisors.find(supervisor => supervisorIdOf(supervisor) === String(company.supervisorId));
     if (byId) return byId;
   }
 
-  const supervisorEmail = company.supervisorEmail?.trim().toLowerCase();
-  if (supervisorEmail) {
-    const byEmail = supervisors.find(supervisor => supervisor.email.trim().toLowerCase() === supervisorEmail);
+  for (const supervisorId of companySupervisorIds(company, links)) {
+    const byId = supervisors.find(supervisor => supervisorIdOf(supervisor) === supervisorId);
+    if (byId) return byId;
+  }
+
+  for (const supervisorEmail of linkedCompanySupervisorEmails(company, links)) {
+    const byEmail = supervisors.find(supervisor => normalizeKey(supervisor.email) === normalizeKey(supervisorEmail));
     if (byEmail) return byEmail;
   }
 
-  const supervisorName = company.supervisorName?.trim().toLowerCase();
-  if (supervisorName) {
-    return supervisors.find(supervisor => supervisorNameOf(supervisor).trim().toLowerCase() === supervisorName);
+  for (const supervisorName of linkedCompanySupervisorNames(company, links)) {
+    const byName = supervisors.find(supervisor => normalizeKey(supervisorNameOf(supervisor)) === normalizeKey(supervisorName));
+    if (byName) return byName;
   }
 
   return undefined;
+};
+const companySupervisorSummary = (company: Company, supervisors: Supervisor[], links: CompanySupervisorLinks = {}) => {
+  const linked = supervisorsForCompany(company, supervisors, links);
+  if (linked.length > 0) return linked.map(supervisorNameOf).join(', ');
+
+  const names = linkedCompanySupervisorNames(company, links);
+  return names.length > 0 ? names.join(', ') : 'Not set';
 };
 const studentAssignmentInfo = (attachments: Attachment[], student: Student) => {
   const assignment = attachmentFor(attachments, student);
@@ -101,6 +184,7 @@ export default function AdminDashboard() {
   const section = location.pathname.split('/').pop() ?? 'dashboard';
   const [assignOpen, setAssignOpen] = useState(false);
   const [companyOpen, setCompanyOpen] = useState(false);
+  const [companySupervisorLinks, setCompanySupervisorLinks] = useState<CompanySupervisorLinks>(() => readCompanySupervisorLinks());
   const [form, setForm] = useState<AssignmentForm>({
     studentId: '',
     supervisorId: '',
@@ -136,6 +220,30 @@ export default function AdminDashboard() {
     queryFn: () => attachmentApi.getAll().then(r => r.data.data ?? []),
   });
 
+  useEffect(() => {
+    if (supervisors.length === 0) return;
+
+    let changed = false;
+    const enriched = Object.fromEntries(
+      Object.entries(companySupervisorLinks).map(([companyId, links]) => [
+        companyId,
+        links.map(link => {
+          if (link.name && link.email) return link;
+
+          const supervisor = supervisors.find(item => supervisorIdOf(item) === link.id);
+          if (!supervisor) return link;
+
+          changed = true;
+          return supervisorLinkFor(supervisor);
+        }),
+      ])
+    );
+
+    if (changed) {
+      writeCompanySupervisorLinks(enriched);
+    }
+  }, [companySupervisorLinks, supervisors]);
+
   const loading = usersLoading || studentsLoading || supervisorsLoading || companiesLoading || attachmentsLoading;
   const loadError = usersError || studentsError || supervisorsError || companiesError || attachmentsError;
 
@@ -146,9 +254,10 @@ export default function AdminDashboard() {
     [attachments, students]
   );
   const selectedCompany = companies.find(company => String(company.id) === form.companyId);
-  const selectedCompanySupervisor = selectedCompany ? supervisorForCompany(selectedCompany, supervisors) : undefined;
+  const availableAssignmentSupervisors = selectedCompany ? supervisorsForCompany(selectedCompany, supervisors, companySupervisorLinks) : [];
+  const selectedCompanySupervisor = selectedCompany ? supervisorForCompany(selectedCompany, supervisors, companySupervisorLinks) : undefined;
   const selectedSupervisor = supervisors.find(supervisor => supervisorIdOf(supervisor) === form.supervisorId);
-  const companyFormSupervisor = supervisors.find(supervisor => supervisorIdOf(supervisor) === companyForm.supervisorId);
+  const companyFormSupervisors = supervisors.filter(supervisor => companyForm.supervisorIds.includes(supervisorIdOf(supervisor)));
   const roleCounts = useMemo(
     () => users.reduce<Record<string, number>>((acc, user) => {
       acc[user.role] = (acc[user.role] ?? 0) + 1;
@@ -178,6 +287,7 @@ export default function AdminDashboard() {
 
   const companyMutation = useMutation({
     mutationFn: (data: CompanyForm) => {
+      const selectedSupervisors = supervisors.filter(supervisor => data.supervisorIds.includes(supervisorIdOf(supervisor)));
       const payload = {
         companyName: data.companyName,
         industry: data.industry || undefined,
@@ -186,13 +296,27 @@ export default function AdminDashboard() {
         email: data.email || undefined,
         phoneNumber: data.phoneNumber || undefined,
         address: data.address || undefined,
-        supervisorId: data.supervisorId || undefined,
-        supervisorName: data.supervisorName || undefined,
-        supervisorEmail: data.supervisorEmail || undefined,
+        supervisorId: data.supervisorIds[0] || undefined,
+        supervisorIds: data.supervisorIds,
+        supervisorName: selectedSupervisors[0] ? supervisorNameOf(selectedSupervisors[0]) : undefined,
+        supervisorNames: selectedSupervisors.map(supervisorNameOf),
+        supervisorEmail: selectedSupervisors[0]?.email || undefined,
+        supervisorEmails: selectedSupervisors.map(supervisor => supervisor.email),
       };
       return data.id ? companyApi.update(data.id, payload) : companyApi.create(payload);
     },
-    onSuccess: async () => {
+    onSuccess: async (response, savedForm) => {
+      const savedCompanyId = savedForm.id ?? response.data.data?.id;
+      if (savedCompanyId) {
+        setCompanySupervisorLinks(current => {
+          const savedLinks = supervisors
+            .filter(supervisor => savedForm.supervisorIds.includes(supervisorIdOf(supervisor)))
+            .map(supervisorLinkFor);
+          const next = { ...current, [String(savedCompanyId)]: savedLinks };
+          writeCompanySupervisorLinks(next);
+          return next;
+        });
+      }
       toast.success(companyForm.id ? 'Company updated' : 'Company created');
       await qc.invalidateQueries({ queryKey: ['adminCompanies'] });
       setCompanyOpen(false);
@@ -215,13 +339,13 @@ export default function AdminDashboard() {
           ? String(studentCompany.id)
           : '';
     const company = companies.find(item => String(item.id) === companyId);
-    const companySupervisor = company ? supervisorForCompany(company, supervisors) : undefined;
+    const companySupervisor = company ? supervisorForCompany(company, supervisors, companySupervisorLinks) : undefined;
     const studentSupervisor = student?.supervisor?.id
       ? undefined
       : student?.supervisor?.email
         ? supervisors.find(item => item.email.trim().toLowerCase() === student.supervisor?.email?.trim().toLowerCase())
         : student?.supervisorName
-          ? supervisors.find(item => supervisorNameOf(item).trim().toLowerCase() === student.supervisorName?.trim().toLowerCase())
+          ? supervisors.find(item => normalizeKey(supervisorNameOf(item)) === normalizeKey(student.supervisorName))
           : undefined;
     setForm({
       studentId: student ? studentIdOf(student) : '',
@@ -244,7 +368,12 @@ export default function AdminDashboard() {
   };
 
   const openCompany = (company?: Company) => {
-    const linkedSupervisor = company ? supervisorForCompany(company, supervisors) : undefined;
+    const linkedSupervisors = company ? supervisorsForCompany(company, supervisors, companySupervisorLinks) : [];
+    const supervisorIds = company
+      ? companySupervisorIds(company, companySupervisorLinks).length > 0
+        ? companySupervisorIds(company, companySupervisorLinks)
+        : linkedSupervisors.map(supervisorIdOf)
+      : [];
     setCompanyForm(company ? {
       id: String(company.id),
       companyName: company.companyName,
@@ -254,32 +383,42 @@ export default function AdminDashboard() {
       email: company.email ?? company.contactEmail ?? '',
       phoneNumber: company.phoneNumber ?? company.contactPhone ?? '',
       address: company.address ?? '',
-      supervisorId: company.supervisorId ? String(company.supervisorId) : linkedSupervisor ? supervisorIdOf(linkedSupervisor) : '',
-      supervisorName: company.supervisorName ?? '',
-      supervisorEmail: company.supervisorEmail ?? '',
+      supervisorIds,
     } : emptyCompanyForm);
     setCompanyOpen(true);
   };
 
   const handleAssignmentCompanyChange = (companyId: string) => {
     const company = companies.find(item => String(item.id) === companyId);
-    const companySupervisor = company ? supervisorForCompany(company, supervisors) : undefined;
+    const companySupervisor = company ? supervisorForCompany(company, supervisors, companySupervisorLinks) : undefined;
+    const companySupervisors = company ? supervisorsForCompany(company, supervisors, companySupervisorLinks) : [];
 
     setForm(current => ({
       ...current,
       companyId,
-      supervisorId: companySupervisor ? supervisorIdOf(companySupervisor) : current.supervisorId,
+      supervisorId: companySupervisor
+        ? supervisorIdOf(companySupervisor)
+        : companySupervisors.some(supervisor => supervisorIdOf(supervisor) === current.supervisorId)
+          ? current.supervisorId
+          : '',
     }));
   };
 
-  const handleCompanySupervisorChange = (supervisorId: string) => {
-    const supervisor = supervisors.find(item => supervisorIdOf(item) === supervisorId);
+  const toggleCompanySupervisor = (supervisorId: string) => {
+    const assignedCompany = companies.find(company =>
+      String(company.id) !== companyForm.id &&
+      supervisorMatchesCompany(supervisors.find(supervisor => supervisorIdOf(supervisor) === supervisorId)!, company, companySupervisorLinks)
+    );
+    if (assignedCompany && !companyForm.supervisorIds.includes(supervisorId)) {
+      toast.error(`This supervisor is already linked to ${assignedCompany.companyName}`);
+      return;
+    }
 
     setCompanyForm(current => ({
       ...current,
-      supervisorId,
-      supervisorName: supervisor ? supervisorNameOf(supervisor) : '',
-      supervisorEmail: supervisor?.email ?? '',
+      supervisorIds: current.supervisorIds.includes(supervisorId)
+        ? current.supervisorIds.filter(id => id !== supervisorId)
+        : [...current.supervisorIds, supervisorId],
     }));
   };
 
@@ -416,7 +555,7 @@ export default function AdminDashboard() {
               <div className="mt-5 space-y-3 text-sm">
                 <InfoRow label="Location" value={companyPlaceOf(company)} />
                 <InfoRow label="Contact" value={company.email ?? company.contactEmail ?? 'Not set'} />
-                <InfoRow label="Company Supervisor" value={company.supervisorName ?? 'Not set'} />
+                <InfoRow label="Company Supervisors" value={companySupervisorSummary(company, supervisors, companySupervisorLinks)} />
                 <InfoRow label="Assigned Students" value={String(assigned)} />
               </div>
             </div>
@@ -530,9 +669,9 @@ export default function AdminDashboard() {
           {selectedCompany && (
             <div className="rounded-lg border border-slate-100 bg-slate-50 px-4 py-3 text-sm text-slate-600">
               <div className="grid gap-3 sm:grid-cols-2">
-                <InfoRow label="Company supervisor" value={selectedCompany.supervisorName ?? 'Not set'} />
-                <InfoRow label="Company supervisor email" value={selectedCompany.supervisorEmail ?? 'Not set'} />
-                <InfoRow label="Matched account" value={selectedCompanySupervisor ? supervisorNameOf(selectedCompanySupervisor) : 'Select below'} />
+                <InfoRow label="Company supervisors" value={companySupervisorSummary(selectedCompany, supervisors, companySupervisorLinks)} />
+                <InfoRow label="Supervisor emails" value={linkedCompanySupervisorEmails(selectedCompany, companySupervisorLinks).join(', ') || 'Not set'} />
+                <InfoRow label="Default match" value={selectedCompanySupervisor ? supervisorNameOf(selectedCompanySupervisor) : 'Select below'} />
                 <InfoRow label="Company contact" value={selectedCompany.email ?? selectedCompany.contactEmail ?? 'Not set'} />
               </div>
             </div>
@@ -540,13 +679,18 @@ export default function AdminDashboard() {
           <FormField label="Company Supervisor" required>
             <select value={form.supervisorId} onChange={e => setForm(current => ({ ...current, supervisorId: e.target.value }))} className="input">
               <option value="">Select company supervisor</option>
-              {supervisors.map(supervisor => (
+              {availableAssignmentSupervisors.map(supervisor => (
                 <option key={supervisorIdOf(supervisor)} value={supervisorIdOf(supervisor)}>
                   {supervisorNameOf(supervisor)}
                 </option>
               ))}
             </select>
           </FormField>
+          {selectedCompany && availableAssignmentSupervisors.length === 0 && (
+            <p className="text-sm text-yellow-700">
+              No registered supervisor is linked to this company. Link one from the Companies page first.
+            </p>
+          )}
           {selectedSupervisor && (
             <div className="rounded-lg border border-primary-100 bg-primary-50 px-4 py-3 text-sm">
               <p className="font-semibold text-primary-900">{supervisorNameOf(selectedSupervisor)}</p>
@@ -603,27 +747,51 @@ export default function AdminDashboard() {
             <FormField label="Phone">
               <input value={companyForm.phoneNumber} onChange={e => setCompanyForm(current => ({ ...current, phoneNumber: e.target.value }))} className="input" />
             </FormField>
-            <FormField label="Registered company supervisor">
-              <select value={companyForm.supervisorId} onChange={e => handleCompanySupervisorChange(e.target.value)} className="input">
-                <option value="">Select company supervisor account</option>
-                {supervisors.map(supervisor => (
-                  <option key={supervisorIdOf(supervisor)} value={supervisorIdOf(supervisor)}>
-                    {supervisorNameOf(supervisor)}
-                  </option>
-                ))}
-              </select>
-            </FormField>
-            <FormField label="Company supervisor">
-              <input value={companyForm.supervisorName} onChange={e => setCompanyForm(current => ({ ...current, supervisorId: '', supervisorName: e.target.value }))} className="input" />
-            </FormField>
-            <FormField label="Company supervisor email">
-              <input value={companyForm.supervisorEmail} onChange={e => setCompanyForm(current => ({ ...current, supervisorId: '', supervisorEmail: e.target.value }))} className="input" />
-            </FormField>
+            <div className="sm:col-span-2">
+              <FormField label="Registered company supervisors">
+                <div className="max-h-56 space-y-2 overflow-y-auto rounded-lg border border-slate-200 bg-white p-3">
+                  {supervisors.map(supervisor => {
+                    const id = supervisorIdOf(supervisor);
+                    const checked = companyForm.supervisorIds.includes(id);
+                    const assignedCompany = companies.find(company =>
+                      String(company.id) !== companyForm.id &&
+                      supervisorMatchesCompany(supervisor, company, companySupervisorLinks)
+                    );
+
+                    return (
+                      <label
+                        key={id}
+                        className={`flex items-center gap-3 rounded-md px-2 py-2 ${assignedCompany ? 'cursor-not-allowed bg-slate-50 opacity-60' : 'cursor-pointer hover:bg-slate-50'}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={Boolean(assignedCompany)}
+                          onChange={() => toggleCompanySupervisor(id)}
+                          className="h-4 w-4 rounded border-slate-300 text-primary-600 focus:ring-primary-500"
+                        />
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-semibold text-slate-800">{supervisorNameOf(supervisor)}</span>
+                          <span className="block truncate text-xs text-slate-500">
+                            {assignedCompany ? `Already linked to ${assignedCompany.companyName}` : supervisor.email}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                  {supervisors.length === 0 && (
+                    <p className="px-2 py-3 text-sm text-slate-500">No company supervisor accounts found.</p>
+                  )}
+                </div>
+              </FormField>
+            </div>
           </div>
-          {companyFormSupervisor && (
+          {companyFormSupervisors.length > 0 && (
             <div className="rounded-lg border border-primary-100 bg-primary-50 px-4 py-3 text-sm">
-              <p className="font-semibold text-primary-900">{supervisorNameOf(companyFormSupervisor)}</p>
-              <p className="text-xs text-primary-700">{companyFormSupervisor.email}</p>
+              <p className="font-semibold text-primary-900">
+                {companyFormSupervisors.length} supervisor{companyFormSupervisors.length === 1 ? '' : 's'} selected
+              </p>
+              <p className="text-xs text-primary-700">{companyFormSupervisors.map(supervisorNameOf).join(', ')}</p>
             </div>
           )}
           <FormField label="Address">

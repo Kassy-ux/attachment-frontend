@@ -6,12 +6,12 @@ import {
   Star, Users, XCircle,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { dailyLogApi, evaluationApi, studentApi, weeklyReportApi } from '../../api';
+import { attachmentApi, companyApi, dailyLogApi, evaluationApi, studentApi, weeklyReportApi } from '../../api';
 import { EmptyState, FormField, Modal, PageHeader, PageLoader, StatCard, StatusBadge } from '../../components/ui';
 import { resolveBackendUrl } from '../../lib/axios';
 import { getErrorMessage } from '../../lib/errors';
 import { useAuthStore } from '../../stores/auth.store';
-import type { AuthUser, DailyLog, Evaluation, Student, WeeklyReport } from '../../types';
+import type { Attachment, AuthUser, Company, DailyLog, Evaluation, Student, WeeklyReport } from '../../types';
 
 type Tab = 'logs' | 'reports' | 'evaluation';
 type SupervisorDashboardProps = {
@@ -27,6 +27,14 @@ type EvaluationForm = {
   recommendation: string;
 };
 
+type CompanySupervisorLink = {
+  id: string;
+  name: string;
+  email: string;
+};
+type CompanySupervisorLinks = Record<string, CompanySupervisorLink[]>;
+
+const supervisorLinksStorageKey = 'attachtrack-company-supervisor-links';
 const studentIdOf = (student: Student) => student.studentId ?? student.id;
 const studentNameOf = (student?: Student | null) => student?.user?.name ?? student?.fullName ?? 'Student';
 const studentRegOf = (student?: Student | null) => student?.regNumber ?? student?.registrationNumber ?? '';
@@ -36,18 +44,95 @@ const logStatusOf = (log: DailyLog) => log.isApproved ? 'approved' : 'pending';
 const reportBodyOf = (report: WeeklyReport) => report.description ?? report.summary ?? report.content ?? '';
 const evaluationIdOf = (evaluation?: Evaluation) => evaluation?.evaluationId ?? evaluation?.id;
 const normalizeKey = (value?: string | null) => value?.trim().toLowerCase() ?? '';
-const studentMatchesSupervisor = (student: Student, user?: AuthUser | null) => {
+const readCompanySupervisorLinks = (): CompanySupervisorLinks => {
+  try {
+    const raw = localStorage.getItem(supervisorLinksStorageKey);
+    const parsed = raw ? JSON.parse(raw) as Record<string, Array<string | CompanySupervisorLink>> : {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).map(([companyId, links]) => [
+        companyId,
+        links.map(link => typeof link === 'string' ? { id: link, name: '', email: '' } : link),
+      ])
+    );
+  } catch {
+    return {};
+  }
+};
+const companySupervisorIds = (company: Company, links: CompanySupervisorLinks = {}) => {
+  const ids = [
+    ...(links[String(company.id)]?.map(link => link.id) ?? []),
+    ...(company.supervisorIds ?? []),
+    ...(company.supervisors?.map(supervisor => supervisor.id) ?? []),
+    company.supervisorId,
+  ].filter((id): id is string | number => id !== undefined && id !== null);
+
+  return [...new Set(ids.map(String))];
+};
+const companySupervisorNames = (company: Company) => [
+  ...(company.supervisorNames ?? []),
+  ...(company.supervisors?.map(supervisor => supervisor.fullName ?? supervisor.name).filter(Boolean) ?? []),
+  company.supervisorName,
+].filter((name): name is string => Boolean(name));
+const linkedCompanySupervisorNames = (company: Company, links: CompanySupervisorLinks = {}) => [
+  ...(links[String(company.id)]?.map(link => link.name).filter(Boolean) ?? []),
+  ...companySupervisorNames(company),
+];
+const companySupervisorEmails = (company: Company) => [
+  ...(company.supervisorEmails ?? []),
+  ...(company.supervisors?.map(supervisor => supervisor.email).filter(Boolean) ?? []),
+  company.supervisorEmail,
+].filter((email): email is string => Boolean(email));
+const linkedCompanySupervisorEmails = (company: Company, links: CompanySupervisorLinks = {}) => [
+  ...(links[String(company.id)]?.map(link => link.email).filter(Boolean) ?? []),
+  ...companySupervisorEmails(company),
+];
+const companyMatchesSupervisor = (company: Company, user?: AuthUser | null, links: CompanySupervisorLinks = {}) => {
+  if (!user) return false;
+
+  const userId = String(user.id);
+  const userEmail = normalizeKey(user.email);
+  const userName = normalizeKey(user.name);
+  const userCompany = normalizeKey(user.companyName ?? user.company?.companyName);
+
+  return companySupervisorIds(company, links).includes(userId) ||
+    linkedCompanySupervisorEmails(company, links).some(email => normalizeKey(email) === userEmail) ||
+    linkedCompanySupervisorNames(company, links).some(name => normalizeKey(name) === userName) ||
+    Boolean(user.companyId && String(company.id) === String(user.companyId)) ||
+    Boolean(userCompany && normalizeKey(company.companyName) === userCompany);
+};
+const attachmentMatchesSupervisor = (attachment: Attachment, user?: AuthUser | null, linkedCompanies: Company[] = []) => {
+  if (!user) return false;
+
+  return String(attachment.supervisorId ?? '') === String(user.id) ||
+    normalizeKey(attachment.supervisorEmail) === normalizeKey(user.email) ||
+    normalizeKey(attachment.supervisorName) === normalizeKey(user.name) ||
+    linkedCompanies.some(company =>
+      String(attachment.companyId ?? '') === String(company.id) ||
+      normalizeKey(attachment.companyName) === normalizeKey(company.companyName)
+    );
+};
+const studentMatchesSupervisor = (
+  student: Student,
+  user?: AuthUser | null,
+  linkedCompanies: Company[] = [],
+  assignedAttachments: Attachment[] = []
+) => {
   if (!user) return false;
 
   const userId = String(user.id);
   const userEmail = normalizeKey(user.email);
   const userCompany = normalizeKey(user.companyName ?? user.company?.companyName);
+  const studentCompanyId = String(student.companyId ?? student.company?.id ?? '');
+  const studentCompanyName = normalizeKey(studentCompanyNameOf(student));
 
   return String(student.supervisorId ?? '') === userId ||
     String(student.supervisor?.id ?? '') === userId ||
     normalizeKey(student.supervisorEmail ?? student.supervisor?.email) === userEmail ||
-    (user.companyId ? String(student.companyId ?? student.company?.id ?? '') === String(user.companyId) : false) ||
-    Boolean(userCompany && normalizeKey(studentCompanyNameOf(student)) === userCompany);
+    assignedAttachments.some(attachment => String(attachment.studentId) === String(studentIdOf(student))) ||
+    linkedCompanies.some(company => String(company.id) === studentCompanyId || normalizeKey(company.companyName) === studentCompanyName) ||
+    (user.companyId ? studentCompanyId === String(user.companyId) : false) ||
+    Boolean(userCompany && studentCompanyName === userCompany);
 };
 
 function EvaluationCard({
@@ -173,18 +258,34 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
   const [selectedLog, setSelectedLog] = useState<DailyLog | null>(null);
   const [selectedReport, setSelectedReport] = useState<WeeklyReport | null>(null);
   const [reviewComment, setReviewComment] = useState('');
+  const [companySupervisorLinks] = useState<CompanySupervisorLinks>(() => readCompanySupervisorLinks());
   const qc = useQueryClient();
 
   const { data: rawStudents = [], isLoading: studentsLoading } = useQuery({
     queryKey: ['supervisorStudents'],
     queryFn: () => studentApi.getAll().then(r => r.data.data ?? []),
   });
+  const { data: companies = [], isLoading: companiesLoading } = useQuery({
+    queryKey: ['supervisorCompanies'],
+    queryFn: () => companyApi.getAll().then(r => r.data.data ?? []),
+  });
+  const { data: attachments = [], isLoading: attachmentsLoading } = useQuery({
+    queryKey: ['supervisorAttachments'],
+    queryFn: () => attachmentApi.getAll().then(r => r.data.data ?? []),
+  });
+  const linkedCompanies = useMemo(
+    () => companies.filter(company => companyMatchesSupervisor(company, user, companySupervisorLinks)),
+    [companies, companySupervisorLinks, user]
+  );
+  const assignedAttachments = useMemo(
+    () => attachments.filter(attachment => attachment.status === 'ongoing' && attachmentMatchesSupervisor(attachment, user, linkedCompanies)),
+    [attachments, linkedCompanies, user]
+  );
   const students = useMemo(() => {
     if (isReadOnly) return rawStudents;
 
-    const matched = rawStudents.filter(student => studentMatchesSupervisor(student, user));
-    return matched.length > 0 ? matched : rawStudents;
-  }, [isReadOnly, rawStudents, user]);
+    return rawStudents.filter(student => studentMatchesSupervisor(student, user, linkedCompanies, assignedAttachments));
+  }, [assignedAttachments, isReadOnly, linkedCompanies, rawStudents, user]);
 
   const effectiveSelectedStudentId = selectedStudentId ?? (students[0] ? studentIdOf(students[0]) : null);
   const selectedStudent = useMemo(
@@ -266,12 +367,13 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
     onError: (e) => toast.error(getErrorMessage(e, 'Could not save evaluation')),
   });
 
-  if (studentsLoading) return <PageLoader />;
+  if (studentsLoading || companiesLoading || attachmentsLoading) return <PageLoader />;
 
   const pendingLogs = logs.filter(log => !log.isApproved).length;
   const pendingReports = reports.filter(report => report.status === 'pending' || report.status === 'submitted').length;
   const companyNames = [...new Set(students.map(studentCompanyNameOf).filter(Boolean))];
-  const companyReference = user?.companyName ?? user?.company?.companyName ?? (companyNames.length === 1 ? companyNames[0] : studentCompanyNameOf(selectedStudent)) ?? '';
+  const linkedCompanyName = linkedCompanies.length === 1 ? linkedCompanies[0].companyName : '';
+  const companyReference = user?.companyName ?? user?.company?.companyName ?? linkedCompanyName ?? (companyNames.length === 1 ? companyNames[0] : studentCompanyNameOf(selectedStudent)) ?? '';
 
   return (
     <div className="space-y-6">

@@ -38,6 +38,10 @@ export interface Company {
   supervisorId?: number | string;
   supervisorName?: string;
   supervisorEmail?: string;
+  supervisorIds?: Array<number | string>;
+  supervisorNames?: string[];
+  supervisorEmails?: string[];
+  supervisors?: Array<Pick<User, 'id' | 'name' | 'fullName' | 'email'>>;
   email?: string;
   phoneNumber?: string;
   contactEmail?: string;
@@ -210,6 +214,9 @@ export interface Supervisor {
   _id?: number | string;
   fullName: string;
   email: string;
+  companyId?: number | string;
+  companyName?: string;
+  company?: Company;
 }
 
 export interface Attachment {
