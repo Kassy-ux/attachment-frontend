@@ -13,7 +13,6 @@ import SupervisorDashboard from "./pages/supervisor/SupervisorDashboard";
 import AdminDashboard from "./pages/admin/AdminDashboard";
 import { DashboardLayout } from "./components/layout/DashboardLayout";
 import { GuestRoute, ProtectedRoute, RoleRoute } from "./components/layout/RouteGuard";
-import PlaceholderPage from "./pages/PlaceholderPage";
 import ErrorPage from "./pages/ErrorPage";
 
 function App() {
@@ -55,9 +54,9 @@ function App() {
                 { path: '/supervisor/students', element: <SupervisorDashboard /> },
                 { path: '/supervisor/logs', element: <SupervisorDashboard /> },
                 { path: '/supervisor/reports', element: <SupervisorDashboard /> },
-                { path: '/supervisor/attendance', element: <PlaceholderPage title="Attendance" /> },
+                { path: '/supervisor/attendance', element: <SupervisorDashboard /> },
                 { path: '/supervisor/evaluations', element: <SupervisorDashboard /> },
-                { path: '/supervisor/notifications', element: <PlaceholderPage title="Notifications" /> },
+                { path: '/supervisor/notifications', element: <SupervisorDashboard /> },
               ],
             },
             {

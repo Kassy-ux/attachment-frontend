@@ -1,19 +1,21 @@
 import { useMemo, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { format } from 'date-fns';
+import { format, isValid } from 'date-fns';
 import {
-  AlertCircle, BookOpen, Building2, CheckCircle2, FileText, Loader2,
-  Star, Users, XCircle,
+  AlertCircle, Bell, BookOpen, Building2, CheckCheck, CheckCircle2, Clock, FileText, Loader2,
+  Star, Trash2, Users, XCircle,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { attachmentApi, companyApi, dailyLogApi, evaluationApi, studentApi, weeklyReportApi } from '../../api';
+import { attendanceApi, attachmentApi, companyApi, dailyLogApi, evaluationApi, notificationApi, studentApi, weeklyReportApi } from '../../api';
 import { EmptyState, FormField, Modal, PageHeader, PageLoader, StatCard, StatusBadge } from '../../components/ui';
 import { resolveBackendUrl } from '../../lib/axios';
 import { getErrorMessage } from '../../lib/errors';
 import { useAuthStore } from '../../stores/auth.store';
-import type { Attachment, AuthUser, Company, DailyLog, Evaluation, Student, WeeklyReport } from '../../types';
+import type { Attendance, Attachment, AuthUser, Company, DailyLog, Evaluation, Notification, Student, WeeklyReport } from '../../types';
 
 type Tab = 'logs' | 'reports' | 'evaluation';
+type SupervisorSection = 'dashboard' | 'students' | 'logs' | 'reports' | 'attendance' | 'evaluations' | 'notifications';
 type SupervisorDashboardProps = {
   readOnly?: boolean;
 };
@@ -43,6 +45,14 @@ const logDateOf = (log: DailyLog) => log.date ?? log.logDate ?? log.createdAt;
 const logStatusOf = (log: DailyLog) => log.isApproved ? 'approved' : 'pending';
 const reportBodyOf = (report: WeeklyReport) => report.description ?? report.summary ?? report.content ?? '';
 const evaluationIdOf = (evaluation?: Evaluation) => evaluation?.evaluationId ?? evaluation?.id;
+const attendanceDateOf = (record: Attendance) => record.date ?? record.attendanceDate ?? new Date().toISOString();
+const attendanceHoursOf = (record: Attendance) => record.hoursWorked ?? record.totalHoursDecimal ?? record.totalHours ?? 0;
+const formatAttendanceTime = (value?: string) => {
+  if (!value) return '--:--';
+  if (/^\d{2}:\d{2}/.test(value)) return value.slice(0, 5);
+  const date = new Date(value);
+  return isValid(date) ? format(date, 'HH:mm') : '--:--';
+};
 const normalizeKey = (value?: string | null) => value?.trim().toLowerCase() ?? '';
 const splitValues = (values: Array<string | undefined>) =>
   values.flatMap(value => value?.split(',') ?? []).map(value => value.trim()).filter(Boolean);
@@ -135,6 +145,52 @@ const studentMatchesSupervisor = (
     linkedCompanies.some(company => String(company.id) === studentCompanyId || normalizeKey(company.companyName) === studentCompanyName) ||
     (user.companyId ? studentCompanyId === String(user.companyId) : false) ||
     Boolean(userCompany && studentCompanyName === userCompany);
+};
+const normalizeNotifications = (payload: unknown) => {
+  if (Array.isArray(payload)) {
+    const notifications = payload as Notification[];
+    return {
+      notifications: notifications.map(item => ({
+        ...item,
+        id: item.id ?? item._id ?? item.createdAt,
+        type: item.type ?? 'general',
+        title: item.title ?? 'Notification',
+        isRead: item.isRead ?? item.read ?? false,
+      })),
+      unreadCount: notifications.filter(item => !(item.isRead ?? item.read ?? false)).length,
+    };
+  }
+
+  if (payload && typeof payload === 'object') {
+    const data = payload as { notifications?: unknown; unreadCount?: unknown };
+    const notifications = Array.isArray(data.notifications)
+      ? (data.notifications as Notification[]).map(item => ({
+          ...item,
+          id: item.id ?? item._id ?? item.createdAt,
+          type: item.type ?? 'general',
+          title: item.title ?? 'Notification',
+          isRead: item.isRead ?? item.read ?? false,
+        }))
+      : [];
+    return {
+      notifications,
+      unreadCount: typeof data.unreadCount === 'number' ? data.unreadCount : notifications.filter(item => !item.isRead).length,
+    };
+  }
+
+  return { notifications: [] as Notification[], unreadCount: 0 };
+};
+const sectionForPath = (pathname: string): SupervisorSection => {
+  const section = pathname.split('/').pop();
+  return ['dashboard', 'students', 'logs', 'reports', 'attendance', 'evaluations', 'notifications'].includes(section ?? '')
+    ? section as SupervisorSection
+    : 'dashboard';
+};
+const tabForSection = (section: SupervisorSection): Tab | undefined => {
+  if (section === 'logs') return 'logs';
+  if (section === 'reports') return 'reports';
+  if (section === 'evaluations') return 'evaluation';
+  return undefined;
 };
 
 function EvaluationCard({
@@ -252,11 +308,24 @@ function EvaluationSummary({ evaluation }: { evaluation?: Evaluation }) {
   );
 }
 
+function InfoTile({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg border border-slate-100 px-4 py-3">
+      <p className="text-xs font-medium text-slate-400">{label}</p>
+      <p className="mt-1 text-sm font-semibold text-slate-800">{value}</p>
+    </div>
+  );
+}
+
 export default function SupervisorDashboard({ readOnly = false }: SupervisorDashboardProps) {
+  const location = useLocation();
   const { user } = useAuthStore();
   const isReadOnly = readOnly || user?.role === 'academic_supervisor';
+  const section = sectionForPath(location.pathname);
+  const routedTab = tabForSection(section);
   const [selectedStudentId, setSelectedStudentId] = useState<string | number | null>(null);
   const [tab, setTab] = useState<Tab>('logs');
+  const activeTab = routedTab ?? tab;
   const [selectedLog, setSelectedLog] = useState<DailyLog | null>(null);
   const [selectedReport, setSelectedReport] = useState<WeeklyReport | null>(null);
   const [reviewComment, setReviewComment] = useState('');
@@ -314,6 +383,16 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
     enabled: !!studentId,
     queryFn: () => evaluationApi.getStudentEvaluations(studentId!).then(r => r.data.data ?? []),
   });
+  const { data: attendance = [], isLoading: attendanceLoading } = useQuery({
+    queryKey: ['supervisorStudentAttendance', studentId],
+    enabled: !!studentId && section === 'attendance',
+    queryFn: () => attendanceApi.getStudentAttendance(studentId!).then(r => r.data.data ?? []),
+  });
+  const { data: notificationsData, isLoading: notificationsLoading, isError: notificationsError, error: notificationsLoadError } = useQuery({
+    queryKey: ['supervisorNotifications'],
+    enabled: section === 'notifications',
+    queryFn: () => notificationApi.getAll().then(r => normalizeNotifications(r.data.data)),
+  });
 
   const ownEvaluation = evaluations.find(evaluation => String(evaluation.supervisorId) === String(user?.id)) ?? evaluations[0];
 
@@ -368,20 +447,65 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
     },
     onError: (e) => toast.error(getErrorMessage(e, 'Could not save evaluation')),
   });
+  const markNotificationReadMutation = useMutation({
+    mutationFn: (id: number | string) => notificationApi.markRead(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['supervisorNotifications'] }),
+  });
+  const markAllNotificationsReadMutation = useMutation({
+    mutationFn: () => notificationApi.markAllRead(),
+    onSuccess: () => {
+      toast.success('All notifications marked read');
+      qc.invalidateQueries({ queryKey: ['supervisorNotifications'] });
+    },
+  });
+  const deleteNotificationMutation = useMutation({
+    mutationFn: (id: number | string) => notificationApi.delete(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['supervisorNotifications'] }),
+  });
 
   if (studentsLoading || companiesLoading || attachmentsLoading) return <PageLoader />;
 
   const pendingLogs = logs.filter(log => !log.isApproved).length;
   const pendingReports = reports.filter(report => report.status === 'pending' || report.status === 'submitted').length;
+  const attendanceHours = attendance.reduce((sum, record) => sum + Number(attendanceHoursOf(record)), 0);
+  const completedAttendance = attendance.filter(record => record.checkOut || record.status === 'completed').length;
+  const unreadNotifications = notificationsData?.unreadCount ?? 0;
+  const notifications = notificationsData?.notifications ?? [];
   const companyNames = [...new Set(students.map(studentCompanyNameOf).filter(Boolean))];
   const linkedCompanyName = linkedCompanies.map(company => company.companyName).join(', ');
   const companyReference = user?.companyName ?? user?.company?.companyName ?? linkedCompanyName ?? (companyNames.length === 1 ? companyNames[0] : studentCompanyNameOf(selectedStudent)) ?? '';
+  const routeTitle = {
+    dashboard: isReadOnly ? 'Academic Supervisor Progress' : 'Company Supervisor Workspace',
+    students: 'My Students',
+    logs: 'Daily Logs',
+    reports: 'Reports',
+    attendance: 'Attendance',
+    evaluations: 'Evaluations',
+    notifications: 'Notifications',
+  }[section];
+  const routeSubtitle = {
+    dashboard: isReadOnly ? 'View assigned student progress without changing submissions' : 'Review assigned students, reports, logs, and evaluations',
+    students: 'Browse the students assigned to your company supervision',
+    logs: 'Review daily log submissions for assigned students',
+    reports: 'Review weekly reports for assigned students',
+    attendance: 'View attendance history for assigned students',
+    evaluations: 'Create and review student evaluations',
+    notifications: unreadNotifications > 0 ? `${unreadNotifications} unread` : 'All caught up',
+  }[section];
+  const showsSubmissionPanel = section === 'dashboard' || section === 'logs' || section === 'reports' || section === 'evaluations';
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title={isReadOnly ? 'Academic Supervisor Progress' : 'Company Supervisor Workspace'}
-        subtitle={isReadOnly ? 'View assigned student progress without changing submissions' : 'Review assigned students, reports, logs, and evaluations'}
+        title={routeTitle}
+        subtitle={routeSubtitle}
+        action={
+          section === 'notifications' && unreadNotifications > 0 ? (
+            <button onClick={() => markAllNotificationsReadMutation.mutate()} disabled={markAllNotificationsReadMutation.isPending} className="btn-secondary text-sm">
+              <CheckCheck size={15} /> Mark all read
+            </button>
+          ) : undefined
+        }
       />
 
       {!isReadOnly && (
@@ -408,10 +532,45 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
         <StatCard title={isReadOnly ? 'Observed Students' : 'Assigned Students'} value={students.length} icon={<Users size={20} className="text-blue-600" />} iconBg="bg-blue-50" />
         <StatCard title="Pending Logs" value={pendingLogs} icon={<AlertCircle size={20} className="text-yellow-600" />} iconBg="bg-yellow-50" />
         <StatCard title="Pending Reports" value={pendingReports} icon={<FileText size={20} className="text-purple-600" />} iconBg="bg-purple-50" />
-        <StatCard title="Evaluations" value={evaluations.length} icon={<Star size={20} className="text-green-600" />} iconBg="bg-green-50" />
+        <StatCard title={section === 'attendance' ? 'Attendance Days' : 'Evaluations'} value={section === 'attendance' ? attendance.length : evaluations.length} icon={section === 'attendance' ? <Clock size={20} className="text-green-600" /> : <Star size={20} className="text-green-600" />} iconBg="bg-green-50" />
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
+      {section === 'notifications' && (
+        notificationsLoading ? <PageLoader /> : (
+          <div className="space-y-3">
+            {notificationsError && (
+              <div className="card border-yellow-100 bg-yellow-50 p-4 text-sm text-yellow-800">
+                {getErrorMessage(notificationsLoadError, 'Could not load notifications.')}
+              </div>
+            )}
+            {notifications.length === 0 ? (
+              <EmptyState icon={<Bell size={32} />} title="No notifications" description="You're all caught up." />
+            ) : notifications.map(notification => (
+              <div key={notification.id} className={`card flex items-start gap-4 p-4 ${notification.isRead ? '' : 'ring-2 ring-primary-100'}`}>
+                <div className="rounded-lg bg-primary-50 p-2 text-primary-700">
+                  <Bell size={16} />
+                </div>
+                <button
+                  onClick={() => !notification.isRead && markNotificationReadMutation.mutate(notification.id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <p className="text-sm font-semibold text-slate-900">{notification.title}</p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-500">{notification.message}</p>
+                  <p className="mt-1.5 text-xs text-slate-400">{format(new Date(notification.createdAt), 'dd MMM yyyy · HH:mm')}</p>
+                </button>
+                <button
+                  onClick={() => deleteNotificationMutation.mutate(notification.id)}
+                  className="rounded-lg p-1.5 text-slate-300 transition hover:bg-red-50 hover:text-red-500"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )
+      )}
+
+      {section !== 'notifications' && <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
         <div className="card overflow-hidden">
           <div className="border-b border-slate-100 px-5 py-4">
             <h2 className="flex items-center gap-2 font-bold text-slate-800">
@@ -448,13 +607,13 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
             </div>
           ) : (
             <>
-              <div className="card p-5">
+              {section !== 'students' && section !== 'attendance' && <div className="card p-5">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
                     <h2 className="text-lg font-bold text-slate-900">{studentNameOf(selectedStudent)}</h2>
                     <p className="text-sm text-slate-500">{studentRegOf(selectedStudent)} · {selectedStudent.course}</p>
                   </div>
-                  <div className="flex rounded-xl bg-slate-100 p-1">
+                  {section === 'dashboard' && <div className="flex rounded-xl bg-slate-100 p-1">
                     {([
                       ['logs', 'Logs'],
                       ['reports', 'Reports'],
@@ -463,16 +622,28 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
                       <button
                         key={key}
                         onClick={() => setTab(key)}
-                        className={`rounded-lg px-3 py-2 text-sm font-semibold ${tab === key ? 'bg-white text-primary-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                        className={`rounded-lg px-3 py-2 text-sm font-semibold ${activeTab === key ? 'bg-white text-primary-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                       >
                         {label}
                       </button>
                     ))}
+                  </div>}
+                </div>
+              </div>}
+
+              {section === 'students' && (
+                <div className="card p-5">
+                  <h2 className="text-lg font-bold text-slate-900">{studentNameOf(selectedStudent)}</h2>
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                    <InfoTile label="Registration" value={studentRegOf(selectedStudent) || 'Not set'} />
+                    <InfoTile label="Course" value={selectedStudent.course || 'Not set'} />
+                    <InfoTile label="Company" value={studentCompanyNameOf(selectedStudent) || companyReference || 'Not assigned'} />
+                    <InfoTile label="Email" value={selectedStudent.email ?? selectedStudent.user?.email ?? 'Not set'} />
                   </div>
                 </div>
-              </div>
+              )}
 
-              {tab === 'logs' && (
+              {activeTab === 'logs' && showsSubmissionPanel && (
                 logsLoading ? <PageLoader /> : logs.length === 0 ? (
                   <div className="card">
                     <EmptyState icon={<BookOpen size={32} />} title="No daily logs" description="This student has not submitted daily logs yet." />
@@ -495,7 +666,7 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
                 )
               )}
 
-              {tab === 'reports' && (
+              {activeTab === 'reports' && showsSubmissionPanel && (
                 reportsLoading ? <PageLoader /> : reports.length === 0 ? (
                   <div className="card">
                     <EmptyState icon={<FileText size={32} />} title="No weekly reports" description="This student has not submitted reports yet." />
@@ -518,7 +689,7 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
                 )
               )}
 
-              {tab === 'evaluation' && (
+              {activeTab === 'evaluation' && showsSubmissionPanel && (
                 evaluationsLoading ? <PageLoader /> : (
                   isReadOnly ? (
                     <EvaluationSummary evaluation={ownEvaluation} />
@@ -532,10 +703,52 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
                   )
                 )
               )}
+
+              {section === 'attendance' && (
+                attendanceLoading ? <PageLoader /> : (
+                  <div className="space-y-4">
+                    <div className="grid gap-4 sm:grid-cols-3">
+                      <StatCard title="Days Recorded" value={attendance.length} icon={<Clock size={18} className="text-blue-600" />} iconBg="bg-blue-50" />
+                      <StatCard title="Completed Days" value={completedAttendance} icon={<CheckCircle2 size={18} className="text-green-600" />} iconBg="bg-green-50" />
+                      <StatCard title="Total Hours" value={attendanceHours} icon={<Clock size={18} className="text-purple-600" />} iconBg="bg-purple-50" />
+                    </div>
+                    {attendance.length === 0 ? (
+                      <div className="card">
+                        <EmptyState icon={<Clock size={32} />} title="No attendance records" description="Attendance records for this student will appear here." />
+                      </div>
+                    ) : (
+                      <div className="card overflow-hidden">
+                        <table className="w-full min-w-[640px] text-left text-sm">
+                          <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                            <tr>
+                              <th className="px-5 py-3">Date</th>
+                              <th className="px-5 py-3">Check in</th>
+                              <th className="px-5 py-3">Check out</th>
+                              <th className="px-5 py-3">Hours</th>
+                              <th className="px-5 py-3">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {attendance.map(record => (
+                              <tr key={record.id ?? attendanceDateOf(record)}>
+                                <td className="px-5 py-4 font-semibold text-slate-800">{format(new Date(attendanceDateOf(record)), 'dd MMM yyyy')}</td>
+                                <td className="px-5 py-4 text-slate-600">{formatAttendanceTime(record.checkIn)}</td>
+                                <td className="px-5 py-4 text-slate-600">{formatAttendanceTime(record.checkOut)}</td>
+                                <td className="px-5 py-4 text-slate-600">{attendanceHoursOf(record)}</td>
+                                <td className="px-5 py-4"><StatusBadge status={record.status ?? (record.checkOut ? 'completed' : 'checked_in')} /></td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )
+              )}
             </>
           )}
         </div>
-      </div>
+      </div>}
 
       <Modal
         open={!!selectedLog}
