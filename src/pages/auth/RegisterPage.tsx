@@ -3,18 +3,53 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import type { Resolver } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
+import { useQuery } from '@tanstack/react-query';
 import { z } from 'zod';
 import { Building2, Eye, EyeOff, GraduationCap, Loader2, Users, UserCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { companyApi } from '../../api';
 import { authApi } from '../../api/auth.api';
 import { useAuthStore } from '../../stores/auth.store';
 import { clsx } from 'clsx';
 import { getErrorMessage } from '../../lib/errors';
 import { normalizeAuthResponse } from '../../lib/auth';
+import type { Company } from '../../types';
 
 type Role = 'student' | 'supervisor';
+type CompanySupervisorLink = {
+  id: string;
+  name: string;
+  email: string;
+};
+type CompanySupervisorLinks = Record<string, CompanySupervisorLink[]>;
 
 const normalizePhone = (phone?: string) => phone?.replace(/[\s-]/g, '') || undefined;
+const supervisorLinksStorageKey = 'attachtrack-company-supervisor-links';
+const readCompanySupervisorLinks = (): CompanySupervisorLinks => {
+  try {
+    const raw = localStorage.getItem(supervisorLinksStorageKey);
+    const parsed = raw ? JSON.parse(raw) as Record<string, Array<string | CompanySupervisorLink>> : {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).map(([companyId, links]) => [
+        companyId,
+        links.map(link => typeof link === 'string' ? { id: link, name: '', email: '' } : link),
+      ])
+    );
+  } catch {
+    return {};
+  }
+};
+const writeCompanySupervisorLink = (company: Company, supervisor: CompanySupervisorLink) => {
+  const links = readCompanySupervisorLinks();
+  const companyId = String(company.id);
+  const existing = links[companyId] ?? [];
+  const nextLinks = existing.some(link => link.id === supervisor.id || link.email.trim().toLowerCase() === supervisor.email.trim().toLowerCase())
+    ? existing.map(link => link.id === supervisor.id || link.email.trim().toLowerCase() === supervisor.email.trim().toLowerCase() ? supervisor : link)
+    : [...existing, supervisor];
+
+  localStorage.setItem(supervisorLinksStorageKey, JSON.stringify({ ...links, [companyId]: nextLinks }));
+};
 
 const phoneSchema = z.string().optional().refine((value) => {
   const phone = normalizePhone(value);
@@ -58,7 +93,7 @@ const supervisorSchema = z.object({
     .regex(/\d/, 'Password needs 1 number'),
   confirmPassword: z.string(),
   phone: phoneSchema,
-  companyName: z.string().trim().min(2, 'Company name is required'),
+  companyId: z.string().min(1, 'Select a company'),
 }).refine(d => d.password === d.confirmPassword, {
   message: "Passwords don't match", path: ['confirmPassword'],
 });
@@ -72,6 +107,7 @@ type RegisterForm = {
   course?: string;
   yearOfStudy?: number;
   phone?: string;
+  companyId?: string;
   companyName?: string;
 };
 
@@ -85,6 +121,15 @@ export default function RegisterPage() {
   const { register, handleSubmit, formState: { errors, isSubmitting }, reset } = useForm<RegisterForm>({
     resolver: zodResolver(schema) as Resolver<RegisterForm>,
   });
+  const {
+    data: companies = [],
+    isLoading: companiesLoading,
+    error: companiesError,
+  } = useQuery({
+    queryKey: ['registerCompanies'],
+    enabled: role === 'supervisor',
+    queryFn: () => companyApi.getAll().then(response => response.data.data ?? []),
+  });
 
   const onRoleChange = (r: Role) => { setRole(r); reset(); };
 
@@ -93,7 +138,8 @@ export default function RegisterPage() {
       const [firstName, ...restName] = data.name.trim().split(/\s+/);
       const lastName = restName.join(' ');
       const phoneNumber = normalizePhone(data.phone);
-      const companyName = data.companyName?.trim();
+      const selectedCompany = companies.find(company => String(company.id) === data.companyId);
+      const companyName = selectedCompany?.companyName;
       const res = role === 'student'
         ? await authApi.registerStudent({
             firstName,
@@ -115,12 +161,25 @@ export default function RegisterPage() {
             password: data.password,
             role: 'supervisor',
             phoneNumber,
+            companyId: selectedCompany?.id,
             companyName,
             supervisorType: 'company',
           });
 
       const { user, accessToken, refreshToken } = normalizeAuthResponse(res.data);
-      setAuth(user, accessToken, refreshToken);
+      const userWithCompany = role === 'supervisor' && selectedCompany
+        ? { ...user, companyId: selectedCompany.id, companyName: selectedCompany.companyName, company: selectedCompany }
+        : user;
+
+      if (role === 'supervisor' && selectedCompany) {
+        writeCompanySupervisorLink(selectedCompany, {
+          id: String(userWithCompany.id),
+          name: userWithCompany.name,
+          email: userWithCompany.email,
+        });
+      }
+
+      setAuth(userWithCompany, accessToken, refreshToken);
       toast.success('Account created successfully!');
       navigate(role === 'supervisor' ? '/supervisor/dashboard' : '/student/dashboard', { replace: true });
     } catch (err) {
@@ -223,13 +282,18 @@ export default function RegisterPage() {
                     Company reference
                   </div>
                   <div>
-                    <label className="label">Company name <span className="text-red-400">*</span></label>
-                    <input
-                      {...register('companyName')}
-                      placeholder="Company name"
-                      className="input"
-                    />
-                    {errors.companyName && <p className="form-error">⚠ {errors.companyName.message}</p>}
+                    <label className="label">Company <span className="text-red-400">*</span></label>
+                    <select {...register('companyId')} className="input" disabled={companiesLoading}>
+                      <option value="">{companiesLoading ? 'Loading companies...' : 'Select company'}</option>
+                      {companies.map(company => (
+                        <option key={company.id} value={company.id}>{company.companyName}</option>
+                      ))}
+                    </select>
+                    {errors.companyId && <p className="form-error">⚠ {errors.companyId.message}</p>}
+                    {companiesError && <p className="form-error">⚠ {getErrorMessage(companiesError, 'Could not load companies')}</p>}
+                    {!companiesLoading && !companiesError && companies.length === 0 && (
+                      <p className="mt-1 text-xs text-slate-500">No companies available yet. Ask an admin to add your company first.</p>
+                    )}
                   </div>
                 </div>
                 <div>

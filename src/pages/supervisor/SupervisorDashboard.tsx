@@ -44,6 +44,8 @@ const logStatusOf = (log: DailyLog) => log.isApproved ? 'approved' : 'pending';
 const reportBodyOf = (report: WeeklyReport) => report.description ?? report.summary ?? report.content ?? '';
 const evaluationIdOf = (evaluation?: Evaluation) => evaluation?.evaluationId ?? evaluation?.id;
 const normalizeKey = (value?: string | null) => value?.trim().toLowerCase() ?? '';
+const splitValues = (values: Array<string | undefined>) =>
+  values.flatMap(value => value?.split(',') ?? []).map(value => value.trim()).filter(Boolean);
 const readCompanySupervisorLinks = (): CompanySupervisorLinks => {
   try {
     const raw = localStorage.getItem(supervisorLinksStorageKey);
@@ -69,20 +71,20 @@ const companySupervisorIds = (company: Company, links: CompanySupervisorLinks = 
 
   return [...new Set(ids.map(String))];
 };
-const companySupervisorNames = (company: Company) => [
+const companySupervisorNames = (company: Company) => splitValues([
   ...(company.supervisorNames ?? []),
   ...(company.supervisors?.map(supervisor => supervisor.fullName ?? supervisor.name).filter(Boolean) ?? []),
   company.supervisorName,
-].filter((name): name is string => Boolean(name));
+]);
 const linkedCompanySupervisorNames = (company: Company, links: CompanySupervisorLinks = {}) => [
   ...(links[String(company.id)]?.map(link => link.name).filter(Boolean) ?? []),
   ...companySupervisorNames(company),
 ];
-const companySupervisorEmails = (company: Company) => [
+const companySupervisorEmails = (company: Company) => splitValues([
   ...(company.supervisorEmails ?? []),
   ...(company.supervisors?.map(supervisor => supervisor.email).filter(Boolean) ?? []),
   company.supervisorEmail,
-].filter((email): email is string => Boolean(email));
+]);
 const linkedCompanySupervisorEmails = (company: Company, links: CompanySupervisorLinks = {}) => [
   ...(links[String(company.id)]?.map(link => link.email).filter(Boolean) ?? []),
   ...companySupervisorEmails(company),
@@ -372,7 +374,7 @@ export default function SupervisorDashboard({ readOnly = false }: SupervisorDash
   const pendingLogs = logs.filter(log => !log.isApproved).length;
   const pendingReports = reports.filter(report => report.status === 'pending' || report.status === 'submitted').length;
   const companyNames = [...new Set(students.map(studentCompanyNameOf).filter(Boolean))];
-  const linkedCompanyName = linkedCompanies.length === 1 ? linkedCompanies[0].companyName : '';
+  const linkedCompanyName = linkedCompanies.map(company => company.companyName).join(', ');
   const companyReference = user?.companyName ?? user?.company?.companyName ?? linkedCompanyName ?? (companyNames.length === 1 ? companyNames[0] : studentCompanyNameOf(selectedStudent)) ?? '';
 
   return (

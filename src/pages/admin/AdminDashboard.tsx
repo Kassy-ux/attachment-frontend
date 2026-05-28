@@ -66,6 +66,8 @@ const studentRegOf = (student: Student) => student.regNumber ?? student.registra
 const supervisorIdOf = (supervisor: Supervisor) => String(supervisor.id ?? supervisor._id);
 const supervisorNameOf = (supervisor: Supervisor) => supervisor.fullName;
 const normalizeKey = (value?: string | null) => value?.trim().toLowerCase() ?? '';
+const splitValues = (values: Array<string | undefined>) =>
+  values.flatMap(value => value?.split(',') ?? []).map(value => value.trim()).filter(Boolean);
 const companyPlaceOf = (company: Company) => [company.city, company.country].filter(Boolean).join(', ') || company.location || 'Location not set';
 const attachmentFor = (attachments: Attachment[], student: Student) =>
   attachments.find(item => String(item.studentId) === studentIdOf(student) && item.status === 'ongoing');
@@ -102,20 +104,20 @@ const companySupervisorIds = (company: Company, links: CompanySupervisorLinks = 
 
   return [...new Set(ids.map(String))];
 };
-const companySupervisorNames = (company: Company) => [
+const companySupervisorNames = (company: Company) => splitValues([
   ...(company.supervisorNames ?? []),
   ...(company.supervisors?.map(supervisor => supervisor.fullName ?? supervisor.name).filter(Boolean) ?? []),
   company.supervisorName,
-].filter((name): name is string => Boolean(name));
+]);
 const linkedCompanySupervisorNames = (company: Company, links: CompanySupervisorLinks = {}) => [
   ...(links[String(company.id)]?.map(link => link.name).filter(Boolean) ?? []),
   ...companySupervisorNames(company),
 ];
-const companySupervisorEmails = (company: Company) => [
+const companySupervisorEmails = (company: Company) => splitValues([
   ...(company.supervisorEmails ?? []),
   ...(company.supervisors?.map(supervisor => supervisor.email).filter(Boolean) ?? []),
   company.supervisorEmail,
-].filter((email): email is string => Boolean(email));
+]);
 const linkedCompanySupervisorEmails = (company: Company, links: CompanySupervisorLinks = {}) => [
   ...(links[String(company.id)]?.map(link => link.email).filter(Boolean) ?? []),
   ...companySupervisorEmails(company),
